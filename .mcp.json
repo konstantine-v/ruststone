@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "ruststone": {
+      "type": "http",
+      "url": "http://localhost:5150/mcp"
+    }
+  }
+}
