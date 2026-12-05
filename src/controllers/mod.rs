@@ -2,6 +2,7 @@
 //! [`Lodestone::fetch`], and respond.
 
 pub mod characters;
+pub mod extract;
 pub mod free_companies;
 pub mod groups;
 
@@ -15,6 +16,7 @@ use crate::lodestone::{ids::PageNo, Lodestone, LodestoneError, Page};
 
 /// `?page=` for paginated sub-resources (defaults to 1).
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PageQuery {
     #[serde(default)]
     pub page: PageNo,

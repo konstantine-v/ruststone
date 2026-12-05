@@ -1,19 +1,21 @@
 //! Linkshells, cross-world linkshells and PvP teams.
 
-use axum::extract::Query;
 use loco_rs::prelude::*;
 
-use super::{respond, PageQuery};
+use super::{
+    extract::{Path, Query},
+    respond, PageQuery,
+};
 use crate::lodestone::{
     ids::{CwlsId, LinkshellId, PvpTeamId},
     pages::{
         groups::{Cwls, GroupRequest, Linkshell, PvpTeam},
-        search::{CwlsEntry, LinkshellEntry, PvpTeamEntry, Search, SearchQuery},
+        search::{CwlsEntry, DcSearchQuery, LinkshellEntry, PvpTeamEntry, Search, SearchQuery},
     },
     Lodestone,
 };
 
-/// `GET /api/linkshells?name=&world=|dc=&page=`
+/// `GET /api/linkshells?name=&(world=|dc=)&page=`
 #[debug_handler]
 async fn search_linkshells(
     lodestone: Lodestone,
@@ -39,7 +41,7 @@ async fn linkshell(
 async fn search_cwls(
     lodestone: Lodestone,
     State(ctx): State<AppContext>,
-    Query(q): Query<SearchQuery>,
+    Query(q): Query<DcSearchQuery>,
 ) -> Result<Response> {
     respond::<Search<CwlsEntry>>(&lodestone, &ctx, q).await
 }
@@ -60,7 +62,7 @@ async fn cwls(
 async fn search_pvp_teams(
     lodestone: Lodestone,
     State(ctx): State<AppContext>,
-    Query(q): Query<SearchQuery>,
+    Query(q): Query<DcSearchQuery>,
 ) -> Result<Response> {
     respond::<Search<PvpTeamEntry>>(&lodestone, &ctx, q).await
 }

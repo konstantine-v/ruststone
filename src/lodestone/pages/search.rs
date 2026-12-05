@@ -9,22 +9,111 @@ use url::Url;
 use super::common::{Crest, CrestSels, IconName, Paged, World};
 use crate::lodestone::{
     ids::{
-        CharacterId, CwlsId, FreeCompanyId, LinkshellId, PageNo, PvpTeamId, SearchName, WorldName,
+        CharacterId, CwlsId, DataCenterName, FreeCompanyId, LinkshellId, PageNo, PvpTeamId,
+        SearchName, WorldName,
     },
     page_url,
     selector::{PagedSel, Sel},
     Page, PageKind, ParseError, Selectors,
 };
 
-/// Query for every search endpoint. `world` wins over `dc` where a kind
-/// supports both; data-center-only kinds (CWLS, PvP teams) ignore `world`.
+/// Query for searches that can be narrowed to a world or a data center
+/// (characters, free companies, linkshells).
+///
+/// `world` and `dc` are mutually exclusive, and unknown keys are rejected, so
+/// a typo is a 400 rather than a silently unfiltered search.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "RawSearchQuery")]
 pub struct SearchQuery {
     pub name: SearchName,
-    pub world: Option<WorldName>,
-    pub dc: Option<WorldName>,
+    pub scope: Option<Scope>,
+    pub page: PageNo,
+}
+
+/// Narrows a [`SearchQuery`] to one world or one data center.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Scope {
+    World(WorldName),
+    Dc(DataCenterName),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSearchQuery {
+    name: SearchName,
+    world: Option<WorldName>,
+    dc: Option<DataCenterName>,
+    #[serde(default)]
+    page: PageNo,
+}
+
+impl TryFrom<RawSearchQuery> for SearchQuery {
+    type Error = &'static str;
+
+    fn try_from(raw: RawSearchQuery) -> Result<Self, Self::Error> {
+        let scope = match (raw.world, raw.dc) {
+            (Some(_), Some(_)) => return Err("pass either `world` or `dc`, not both"),
+            (Some(world), None) => Some(Scope::World(world)),
+            (None, Some(dc)) => Some(Scope::Dc(dc)),
+            (None, None) => None,
+        };
+        Ok(Self {
+            name: raw.name,
+            scope,
+            page: raw.page,
+        })
+    }
+}
+
+/// Query for cross-world searches (CWLS, PvP teams), which can only be
+/// narrowed to a data center. `world` is an unknown key here, so it is a 400.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DcSearchQuery {
+    pub name: SearchName,
+    pub dc: Option<DataCenterName>,
     #[serde(default)]
     pub page: PageNo,
+}
+
+/// What every search query contributes to the Lodestone URL.
+pub trait SearchParams: Serialize + Send + 'static {
+    fn name(&self) -> &SearchName;
+    fn page(&self) -> PageNo;
+    /// The Lodestone's own filter parameter, if any.
+    fn filter(&self) -> Option<(&'static str, String)>;
+}
+
+impl SearchParams for SearchQuery {
+    fn name(&self) -> &SearchName {
+        &self.name
+    }
+
+    fn page(&self) -> PageNo {
+        self.page
+    }
+
+    fn filter(&self) -> Option<(&'static str, String)> {
+        Some(match self.scope.as_ref()? {
+            Scope::World(world) => ("worldname", world.as_ref().to_owned()),
+            Scope::Dc(dc) => ("worldname", format!("_dc_{}", dc.as_ref())),
+        })
+    }
+}
+
+impl SearchParams for DcSearchQuery {
+    fn name(&self) -> &SearchName {
+        &self.name
+    }
+
+    fn page(&self) -> PageNo {
+        self.page
+    }
+
+    fn filter(&self) -> Option<(&'static str, String)> {
+        Some(("dcname", self.dc.as_ref()?.as_ref().to_owned()))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,16 +146,13 @@ impl SearchTarget {
             Self::PvpTeam => "pvpteam",
         }
     }
-
-    /// CWLS and PvP teams are cross-world: filtered by `dcname` only.
-    const fn dc_only(self) -> bool {
-        matches!(self, Self::Cwls | Self::PvpTeam)
-    }
 }
 
 /// One searchable kind: which selectors it uses and how an entry is read.
 pub trait SearchEntry: Serialize + Sized + Send + 'static {
     const TARGET: SearchTarget;
+    /// [`SearchQuery`], or [`DcSearchQuery`] for cross-world kinds.
+    type Query: SearchParams;
     type Sels;
 
     fn sels(sel: &Selectors) -> &PagedSel<Self::Sels>;
@@ -80,29 +166,22 @@ pub struct Search<E>(pub Paged<E>);
 
 impl<E: SearchEntry> Page for Search<E> {
     const KIND: PageKind = PageKind::Search(E::TARGET);
-    type Request = SearchQuery;
+    type Request = E::Query;
 
-    fn url(base: &Url, q: &SearchQuery) -> Url {
-        let target = E::TARGET;
-        let mut url = page_url(base, [target.path()]);
+    fn url(base: &Url, q: &E::Query) -> Url {
+        let mut url = page_url(base, [E::TARGET.path()]);
         {
             let mut pairs = url.query_pairs_mut();
-            pairs.append_pair("q", q.name.as_ref());
-            if target.dc_only() {
-                if let Some(dc) = &q.dc {
-                    pairs.append_pair("dcname", dc.as_ref());
-                }
-            } else if let Some(world) = &q.world {
-                pairs.append_pair("worldname", world.as_ref());
-            } else if let Some(dc) = &q.dc {
-                pairs.append_pair("worldname", &format!("_dc_{}", dc.as_ref()));
+            pairs.append_pair("q", q.name().as_ref());
+            if let Some((key, value)) = q.filter() {
+                pairs.append_pair(key, &value);
             }
-            pairs.append_pair("page", &q.page.to_string());
+            pairs.append_pair("page", &q.page().to_string());
         }
         url
     }
 
-    fn parse(doc: &Html, sel: &Selectors, _q: &SearchQuery) -> Result<Self, ParseError> {
+    fn parse(doc: &Html, sel: &Selectors, _q: &E::Query) -> Result<Self, ParseError> {
         Ok(Self(E::sels(sel).parse(doc, E::parse)))
     }
 }
@@ -143,6 +222,7 @@ pub struct CharacterEntrySels {
 
 impl SearchEntry for CharacterEntry {
     const TARGET: SearchTarget = SearchTarget::Character;
+    type Query = SearchQuery;
     type Sels = CharacterEntrySels;
 
     fn sels(sel: &Selectors) -> &PagedSel<Self::Sels> {
@@ -197,6 +277,7 @@ pub struct FreeCompanyEntrySels {
 
 impl SearchEntry for FreeCompanyEntry {
     const TARGET: SearchTarget = SearchTarget::FreeCompany;
+    type Query = SearchQuery;
     type Sels = FreeCompanyEntrySels;
 
     fn sels(sel: &Selectors) -> &PagedSel<Self::Sels> {
@@ -240,6 +321,7 @@ pub struct LinkshellEntrySels {
 
 impl SearchEntry for LinkshellEntry {
     const TARGET: SearchTarget = SearchTarget::Linkshell;
+    type Query = SearchQuery;
     type Sels = LinkshellEntrySels;
 
     fn sels(sel: &Selectors) -> &PagedSel<Self::Sels> {
@@ -277,6 +359,7 @@ pub struct CwlsEntrySels {
 
 impl SearchEntry for CwlsEntry {
     const TARGET: SearchTarget = SearchTarget::Cwls;
+    type Query = DcSearchQuery;
     type Sels = CwlsEntrySels;
 
     fn sels(sel: &Selectors) -> &PagedSel<Self::Sels> {
@@ -314,6 +397,7 @@ pub struct PvpTeamEntrySels {
 
 impl SearchEntry for PvpTeamEntry {
     const TARGET: SearchTarget = SearchTarget::PvpTeam;
+    type Query = DcSearchQuery;
     type Sels = PvpTeamEntrySels;
 
     fn sels(sel: &Selectors) -> &PagedSel<Self::Sels> {

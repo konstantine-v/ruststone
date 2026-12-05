@@ -15,7 +15,7 @@
 //! because the regional site localizes them. Closed, language-independent
 //! sets — jobs, gender symbols, free company focus — are enums.
 //!
-//! The HTTP routes, status codes, and MCP tools are documented in the crate README.
+//! The HTTP routes, status codes, and MCP tools are documented in `docs/`.
 
 pub mod app;
 pub mod controllers;

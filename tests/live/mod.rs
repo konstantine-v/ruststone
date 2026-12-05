@@ -32,8 +32,7 @@ fn json<P>(page: &Cached<P>) -> Value {
 fn query(name: &str) -> SearchQuery {
     SearchQuery {
         name: SearchName::try_from(name.to_owned()).unwrap(),
-        world: None,
-        dc: None,
+        scope: None,
         page: PageNo::FIRST,
     }
 }

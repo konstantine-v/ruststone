@@ -126,9 +126,20 @@ async fn invalid_input_is_rejected_before_any_upstream_call() {
             "/api/characters?name=x&world=Gil%26x%3D1",
             "/api/cwls/not-a-hash",
             "/api/pvp_teams/..%2F..%2Fetc",
+            // `world` and `dc` are mutually exclusive.
+            "/api/characters?name=x&world=Gilgamesh&dc=Aether",
+            // Cross-world searches have no `world` filter.
+            "/api/cwls?name=x&world=Gilgamesh",
+            // Unknown keys are typos, not ignored.
+            "/api/characters?name=x&wrold=Gilgamesh",
+            "/api/characters/1?includes=mounts",
+            "/api/free_companies/1/members?pg=2",
         ] {
             let res = request.get(uri).await;
             assert_eq!(res.status_code(), 400, "{uri}: {}", res.text());
+            let body: Value = res.json();
+            assert_eq!(body["error"], "invalid_input", "{uri}: {body}");
+            assert!(body["description"].is_string(), "{uri}: {body}");
         }
     })
     .await;
@@ -200,6 +211,7 @@ async fn mcp_lists_tools_and_calls_them_through_the_api() {
         let text = call["result"]["content"][0]["text"].as_str().unwrap();
         let profile: Value = serde_json::from_str(text).unwrap();
         assert_eq!(profile["character"]["name"], "Test Character");
+        assert_eq!(call["result"]["structuredContent"], profile);
 
         // API validation surfaces as a tool error, not a protocol error.
         let bad: Value = rpc(json!({
@@ -217,7 +229,52 @@ async fn mcp_lists_tools_and_calls_them_through_the_api() {
         .await
         .json();
         assert_eq!(unknown["error"]["code"], -32602);
+        assert_eq!(unknown["id"], 5);
+
+        let wrong_version: Value = rpc(json!({ "jsonrpc": "1.0", "id": "a", "method": "ping" }))
+            .await
+            .json();
+        assert_eq!(wrong_version["error"]["code"], -32600);
+        assert_eq!(wrong_version["id"], "a");
+
+        let missing: Value = rpc(json!({ "jsonrpc": "2.0", "id": 6, "method": "nope" }))
+            .await
+            .json();
+        assert_eq!(missing["error"]["code"], -32601);
     })
     .await;
     assert_eq!(upstream.count("/lodestone/character/1/"), 1);
+}
+
+#[tokio::test]
+#[serial]
+async fn search_filters_map_to_lodestone_parameters() {
+    let upstream = Upstream::start().await;
+    request::<App, _, _>(|request, _ctx| async move {
+        let res = request.get("/api/characters?name=x&world=Gilgamesh").await;
+        assert_eq!(res.status_code(), 200, "{}", res.text());
+
+        let res = request.get("/api/cwls?name=x&dc=Aether&page=2").await;
+        assert_eq!(res.status_code(), 200, "{}", res.text());
+        assert_eq!(
+            res.json::<Value>(),
+            json!({
+                "items": [],
+                "pagination": { "page": 1, "total_pages": 0, "next": null, "prev": null }
+            })
+        );
+    })
+    .await;
+    let hits: Vec<_> = upstream
+        .hits()
+        .into_iter()
+        .map(|h| h.path_and_query)
+        .collect();
+    assert_eq!(
+        hits,
+        [
+            "/lodestone/character/?q=x&worldname=Gilgamesh&page=1",
+            "/lodestone/crossworld_linkshell/?q=x&dcname=Aether&page=2",
+        ]
+    );
 }

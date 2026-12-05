@@ -1,8 +1,11 @@
-use axum::extract::Query;
 use loco_rs::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use super::{cached_json, include, respond, Included, PageQuery};
+use super::{
+    cached_json,
+    extract::{Path, Query},
+    include, respond, Included, PageQuery,
+};
 use crate::lodestone::{
     ids::{CharacterId, CommaList, PageNo},
     pages::{
@@ -25,6 +28,7 @@ pub enum Section {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ShowQuery {
     #[serde(default)]
     pub include: CommaList<Section>,

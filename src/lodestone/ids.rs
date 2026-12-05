@@ -6,7 +6,8 @@
 //!
 //! Numeric IDs are non-zero. Hash IDs (`CwlsId`, `PvpTeamId`) are 40 hex
 //! characters and are lowercased. `SearchName` is 1–64 characters with no
-//! controls. `WorldName` is 2–20 ASCII letters. `PageNo` starts at 1.
+//! controls. `WorldName` and `DataCenterName` are 2–20 ASCII letters.
+//! `PageNo` starts at 1.
 //!
 //! ```
 //! use std::num::NonZeroU64;
@@ -174,34 +175,49 @@ impl AsRef<str> for SearchName {
     }
 }
 
-/// World or data center name: 2–20 ASCII letters (e.g. `Gilgamesh`, `Aether`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct WorldName(String);
+macro_rules! place_name {
+    ($(#[$meta:meta])* $name:ident, $what:literal) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(try_from = "String", into = "String")]
+        pub struct $name(String);
 
-impl TryFrom<String> for WorldName {
-    type Error = &'static str;
+        impl TryFrom<String> for $name {
+            type Error = &'static str;
 
-    fn try_from(s: String) -> Result<Self, Self::Error> {
-        if (2..=20).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphabetic()) {
-            Ok(Self(s))
-        } else {
-            Err("world/dc must be 2 to 20 ASCII letters")
+            fn try_from(s: String) -> Result<Self, Self::Error> {
+                if (2..=20).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphabetic()) {
+                    Ok(Self(s))
+                } else {
+                    Err(concat!($what, " must be 2 to 20 ASCII letters"))
+                }
+            }
         }
-    }
+
+        impl From<$name> for String {
+            fn from(v: $name) -> Self {
+                v.0
+            }
+        }
+
+        impl AsRef<str> for $name {
+            fn as_ref(&self) -> &str {
+                &self.0
+            }
+        }
+    };
 }
 
-impl From<WorldName> for String {
-    fn from(v: WorldName) -> Self {
-        v.0
-    }
-}
-
-impl AsRef<str> for WorldName {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
+place_name!(
+    /// World name: 2–20 ASCII letters (e.g. `Gilgamesh`).
+    WorldName,
+    "world"
+);
+place_name!(
+    /// Data center name: 2–20 ASCII letters (e.g. `Aether`).
+    DataCenterName,
+    "dc"
+);
 
 /// Comma-separated list in a query string (`?include=a,b`), each item parsed
 /// with `T`'s own `Deserialize` (so enums keep their serde names). Duplicates
@@ -263,6 +279,8 @@ mod tests {
         );
         assert!(WorldName::try_from("Gilgamesh".to_owned()).is_ok());
         assert!(WorldName::try_from("Gil&x=1".to_owned()).is_err());
+        assert!(DataCenterName::try_from("Aether".to_owned()).is_ok());
+        assert!(DataCenterName::try_from("A".to_owned()).is_err());
     }
 
     #[test]

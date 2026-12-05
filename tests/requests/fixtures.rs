@@ -121,6 +121,8 @@ async fn serve(State(upstream): State<Upstream>, req: Request) -> Response {
         "/lodestone/character/3/class_job/" => StatusCode::FORBIDDEN.into_response(),
         "/lodestone/character/4/" => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         "/lodestone/character/" => Html(CHARACTER_SEARCH).into_response(),
+        // A search with no results.
+        "/lodestone/crossworld_linkshell/" => Html("<html><body></body></html>").into_response(),
         _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
