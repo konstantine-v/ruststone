@@ -1,5 +1,6 @@
-//! `character/{id}/`: profile, attributes and gear, all from one page
-//! (`profile/character.json` + `attributes.json` + `gearset.json`).
+//! `character/{id}/`: profile and attributes (`profile/character.json` +
+//! `attributes.json`), plus one lazy-loaded tooltip per equipped item
+//! (`character/{id}/equipment/tooltip/{slot}`, `assets/gear_tooltip.json`).
 
 use std::collections::BTreeMap;
 
@@ -37,6 +38,9 @@ pub struct Character {
     pub active_class_job: ActiveClassJob,
     pub attributes: Attributes,
     pub gear: BTreeMap<GearSlot, GearPiece>,
+    /// Occupied slots, whose tooltips still have to be fetched.
+    #[serde(skip)]
+    slots: Vec<GearSlot>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -176,8 +180,8 @@ attributes!(
     mp_gp_cp,
 );
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all(serialize = "snake_case", deserialize = "UPPERCASE"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum GearSlot {
     MainHand,
     OffHand,
@@ -195,6 +199,32 @@ pub enum GearSlot {
     SoulCrystal,
 }
 
+impl GearSlot {
+    /// In Lodestone order: the index is the number in the tooltip URL.
+    const ALL: [Self; 14] = [
+        Self::MainHand,
+        Self::OffHand,
+        Self::Head,
+        Self::Body,
+        Self::Hands,
+        Self::Waist,
+        Self::Legs,
+        Self::Feet,
+        Self::Earrings,
+        Self::Necklace,
+        Self::Bracelets,
+        Self::Ring1,
+        Self::Ring2,
+        Self::SoulCrystal,
+    ];
+
+    /// `…/equipment/tooltip/<n>` → slot. `None` for others (`glasses`).
+    fn from_tooltip_url(url: &str) -> Option<Self> {
+        let index: usize = url.rsplit('/').next()?.parse().ok()?;
+        Self::ALL.get(index).copied()
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct GearPiece {
     pub name: String,
@@ -202,7 +232,10 @@ pub struct GearPiece {
     pub db_id: Option<String>,
     pub item_level: Option<u16>,
     pub glamour: Option<Glamour>,
+    /// First dye channel.
     pub dye: Option<String>,
+    /// Second dye channel, on items that have one.
+    pub dye_2: Option<String>,
     pub materia: Vec<String>,
     pub crafter: Option<String>,
     /// The classes/jobs that can equip the item, as displayed.
@@ -215,58 +248,56 @@ pub struct Glamour {
     pub db_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct GearSels(BTreeMap<GearSlot, GearPieceSels>);
-
-/// The soul crystal only has `NAME`, `CLASS_LIST` and `ITEM_LEVEL`.
+/// `SLOTS` is matched on the character page, the rest inside one tooltip.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-struct GearPieceSels {
+pub struct GearSels {
+    slots: Sel,
     name: Sel,
-    db_link: Option<Sel>,
-    mirage_name: Option<Sel>,
-    mirage_db_link: Option<Sel>,
-    stain: Option<Sel>,
-    materia_1: Option<Sel>,
-    materia_2: Option<Sel>,
-    materia_3: Option<Sel>,
-    materia_4: Option<Sel>,
-    materia_5: Option<Sel>,
-    creator_name: Option<Sel>,
-    class_list: Option<Sel>,
+    db_link: Sel,
+    mirage_name: Sel,
+    mirage_db_link: Sel,
+    stain: Sel,
+    #[serde(rename = "STAIN_2")]
+    stain_2: Sel,
+    materia: Sel,
+    creator_name: Sel,
+    class_list: Sel,
     item_level: Sel,
 }
 
-impl GearPieceSels {
+impl GearSels {
+    fn occupied(&self, scope: ElementRef<'_>) -> Vec<GearSlot> {
+        self.slots
+            .all(scope)
+            .filter_map(|el| el.value().attr("data-lazy_load_url"))
+            .filter_map(GearSlot::from_tooltip_url)
+            .collect()
+    }
+
     fn parse(&self, scope: ElementRef<'_>) -> Option<GearPiece> {
-        let db_id = |sel: Option<&Sel>| {
-            sel.and_then(|s| s.attr(scope, "href"))
-                .and_then(|h| db_id(&h))
-        };
-        let text = |sel: Option<&Sel>| sel.and_then(|s| s.text(scope));
-        let materia = [
-            &self.materia_1,
-            &self.materia_2,
-            &self.materia_3,
-            &self.materia_4,
-            &self.materia_5,
-        ]
-        .into_iter()
-        .filter_map(|m| m.as_ref()?.capture(scope, "Name"))
-        .collect();
+        let db_id = |sel: &Sel| sel.text(scope).and_then(|href| db_id(&href));
+        // `Name<br><span>Bonus</span>`: only the name is wanted.
+        let materia = self
+            .materia
+            .all(scope)
+            .filter_map(|el| el.text().next())
+            .map(|name| name.trim().to_owned())
+            .collect();
 
         Some(GearPiece {
             name: self.name.text(scope)?,
-            db_id: db_id(self.db_link.as_ref()),
+            db_id: db_id(&self.db_link),
             item_level: self.item_level.digits(scope),
-            glamour: text(self.mirage_name.as_ref()).map(|name| Glamour {
+            glamour: self.mirage_name.text(scope).map(|name| Glamour {
                 name,
-                db_id: db_id(self.mirage_db_link.as_ref()),
+                db_id: db_id(&self.mirage_db_link),
             }),
-            dye: text(self.stain.as_ref()),
+            dye: self.stain.text(scope),
+            dye_2: self.stain_2.text(scope),
             materia,
-            crafter: text(self.creator_name.as_ref()),
-            class_list: text(self.class_list.as_ref()),
+            crafter: self.creator_name.text(scope),
+            class_list: self.class_list.text(scope),
         })
     }
 }
@@ -337,20 +368,57 @@ impl Page for Character {
                 level: p.active_classjob_level.capture_num(s, "Level"),
             },
             attributes: sel.character.attributes.parse(s),
-            gear: sel
-                .character
-                .gear
-                .0
-                .iter()
-                .filter_map(|(slot, piece)| Some((*slot, piece.parse(s)?)))
-                .collect(),
+            gear: BTreeMap::new(),
+            slots: sel.character.gear.occupied(s),
         })
+    }
+
+    fn parts(&self, base: &Url) -> Vec<Url> {
+        let id = self.id.to_string();
+        self.slots
+            .iter()
+            .map(|slot| {
+                let index = (*slot as usize).to_string();
+                let mut url = page_url(base, ["character", &id, "equipment", "tooltip", &index]);
+                // Unlike pages, tooltips have no trailing slash.
+                if let Ok(mut path) = url.path_segments_mut() {
+                    path.pop_if_empty();
+                }
+                url
+            })
+            .collect()
+    }
+
+    fn add_parts(&mut self, parts: &[Option<String>], sel: &Selectors) {
+        for (slot, html) in self.slots.iter().zip(parts) {
+            let piece = html.as_ref().and_then(|html| {
+                let doc = Html::parse_document(html);
+                sel.character.gear.parse(doc.root_element())
+            });
+            if let Some(piece) = piece {
+                self.gear.insert(*slot, piece);
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tooltip_urls_map_to_slots() {
+        let slot = |n| {
+            GearSlot::from_tooltip_url(&format!("/lodestone/character/1/equipment/tooltip/{n}"))
+        };
+        assert_eq!(slot("0"), Some(GearSlot::MainHand));
+        assert_eq!(slot("13"), Some(GearSlot::SoulCrystal));
+        assert_eq!(slot("14"), None);
+        assert_eq!(slot("glasses"), None);
+        for (index, slot) in GearSlot::ALL.iter().enumerate() {
+            assert_eq!(*slot as usize, index);
+        }
+    }
 
     #[test]
     fn extracts_db_ids() {

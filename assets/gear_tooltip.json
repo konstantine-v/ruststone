@@ -1,0 +1,16 @@
+{
+  "SLOTS": {
+    "selector": ".js__db_tooltip[data-lazy_load_url*='/equipment/tooltip/']",
+    "attribute": "data-lazy_load_url"
+  },
+  "NAME": { "selector": ".db-tooltip__item__name" },
+  "DB_LINK": { "selector": ".db-tooltip__bt_item_detail > a", "attribute": "href" },
+  "ITEM_LEVEL": { "selector": ".db-tooltip__item__level" },
+  "MIRAGE_NAME": { "selector": ".db-tooltip__item__mirage > p" },
+  "MIRAGE_DB_LINK": { "selector": ".db-tooltip__item__mirage > p > a", "attribute": "href" },
+  "STAIN": { "selector": ".stain:nth-child(1) > a" },
+  "STAIN_2": { "selector": ".stain:nth-child(2) > a" },
+  "MATERIA": { "selector": ".db-tooltip__materia__txt" },
+  "CREATOR_NAME": { "selector": ".db-tooltip__info_text > a[href*='/lodestone/character/']" },
+  "CLASS_LIST": { "selector": ".db-tooltip__item_equipment__class" }
+}

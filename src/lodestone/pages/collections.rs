@@ -19,6 +19,16 @@ pub struct Collection {
     pub items: Vec<IconName>,
 }
 
+impl Collection {
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            total: Some(0),
+            items: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub struct CollectionSels {

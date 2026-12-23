@@ -1,14 +1,13 @@
-//! A stand-in Lodestone on `127.0.0.1:5199` (see `config/test.yaml`) that
-//! serves minimal pages shaped to the vendored selectors and records every hit.
+//! A stand-in Lodestone that serves minimal pages shaped to the vendored
+//! selectors and records every hit.
 
-use std::sync::{Arc, Mutex};
-
-use axum::{
-    extract::{Request, State},
-    http::{header::USER_AGENT, StatusCode},
-    response::{Html, IntoResponse, Response},
-    Router,
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
 };
+
+use ruststone::lodestone::{BoxFuture, Fetcher, LodestoneError, Reply};
+use url::Url;
 
 pub const CHARACTER: &str = r#"<html><body>
 <div class="frame__chara">
@@ -62,6 +61,40 @@ pub const CHARACTER_SEARCH: &str = r#"<html><body>
 </div>
 </body></html>"#;
 
+/// Three tooltips to load, plus facewear, which is not a gear slot.
+pub const CHARACTER_WITH_GEAR: &str = r#"<html><body>
+<div class="frame__chara">
+  <a class="frame__chara__link"></a>
+  <div class="frame__chara__box"><p class="frame__chara__name">Test Character</p></div>
+</div>
+<div class="icon-c--0 ic_reflection_box js__db_tooltip" data-lazy_load_url="/lodestone/character/5/equipment/tooltip/0"></div>
+<div class="icon-c--3 ic_reflection_box js__db_tooltip" data-lazy_load_url="/lodestone/character/5/equipment/tooltip/3"></div>
+<div class="icon-c--13 ic_reflection_box js__db_tooltip" data-lazy_load_url="/lodestone/character/5/equipment/tooltip/13"></div>
+<div class="icon-c--glasses ic_reflection_box js__db_tooltip" data-lazy_load_url="/lodestone/character/5/equipment/tooltip/glasses"></div>
+</body></html>"#;
+
+pub const TOOLTIP_MAIN_HAND: &str = r#"
+<div class="db-tooltip db-tooltip__wrapper item_detail_box"><div class="db-tooltip__l_main">
+<h2 class="db-tooltip__item__name txt-rarity_rare">Fomalhaut</h2>
+<div class="db-tooltip__item__mirage clearifx"><div class="db-tooltip__item__mirage__ic"></div><p>Mighty Thundershower<a href="/lodestone/playguide/db/item/c4b059e842e/" class="db-tooltip__item__mirage__btn"></a></p></div>
+<div class="db-tooltip__bt_item_detail"><a href="/lodestone/playguide/db/item/da7ba7b94cd/"><img></a></div>
+<div class="db-tooltip__item__level ">Item Level 430</div>
+<div class="db-tooltip__item_equipment"><div class="db-tooltip__item_equipment__class">MCH</div><div class="db-tooltip__item_equipment__level">Lv. 80</div></div>
+<ul class="db-tooltip__materia"><li><div class="socket">&nbsp;</div></li></ul>
+</div></div>"#;
+
+pub const TOOLTIP_BODY: &str = r#"
+<div class="db-tooltip db-tooltip__wrapper item_detail_box"><div class="db-tooltip__l_main">
+<h2 class="db-tooltip__item__name">Tester&#39;s Coat</h2>
+<div class="db-tooltip__item__level ">Item Level 710</div>
+<div class="list_1col eorzeadb_tooltip_mb10"><div class="stain">Dye 1: Undyed</div><div class="stain">Dye 2: <a href="/lodestone/playguide/db/item/873f9a66852/">Wine Red</a></div></div>
+<ul class="db-tooltip__materia">
+<li><div class="socket materia12"></div><div class="db-tooltip__materia__txt">Savage Might Materia XII<br><span class="db-tooltip__materia__txt--base">Determination +54</span></div></li>
+<li><div class="socket materia10"></div><div class="db-tooltip__materia__txt">Savage Aim Materia X<br><span class="db-tooltip__materia__txt--base">Critical Hit +36</span></div></li>
+</ul>
+<div class="db-popup__inner"><div class="db-tooltip__info_text"><a href="/lodestone/character/9/">Crafty Tester</a></div></div>
+</div></div>"#;
+
 #[derive(Debug, Clone)]
 pub struct Hit {
     pub path_and_query: String,
@@ -72,17 +105,6 @@ pub struct Hit {
 pub struct Upstream(Arc<Mutex<Vec<Hit>>>);
 
 impl Upstream {
-    /// Binds the fixed test port; the server lives as long as the test runtime.
-    pub async fn start() -> Self {
-        let upstream = Self::default();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:5199")
-            .await
-            .unwrap();
-        let app = Router::new().fallback(serve).with_state(upstream.clone());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        upstream
-    }
-
     pub fn hits(&self) -> Vec<Hit> {
         self.0.lock().unwrap().clone()
     }
@@ -95,32 +117,45 @@ impl Upstream {
     }
 }
 
-async fn serve(State(upstream): State<Upstream>, req: Request) -> Response {
-    let path_and_query = req
-        .uri()
-        .path_and_query()
-        .map(ToString::to_string)
-        .unwrap_or_default();
-    let user_agent = req
-        .headers()
-        .get(USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default()
-        .to_owned();
-    let mobile = user_agent.contains("iPhone");
-    upstream.0.lock().unwrap().push(Hit {
-        path_and_query,
-        user_agent,
-    });
+impl Fetcher for Upstream {
+    fn get<'a>(
+        &'a self,
+        url: &'a Url,
+        user_agent: &'a str,
+        _timeout: Duration,
+    ) -> BoxFuture<'a, Result<Reply, LodestoneError>> {
+        self.0.lock().unwrap().push(Hit {
+            path_and_query: url[url::Position::BeforePath..].to_owned(),
+            user_agent: user_agent.to_owned(),
+        });
+        let (mut status, mut body) = serve(url.path(), user_agent.contains("iPhone"));
+        // Rate limited once, then fine.
+        if url.path() == "/lodestone/character/5/equipment/tooltip/0" && self.count(url.path()) == 1
+        {
+            (status, body) = (429, "");
+        }
+        let body = body.to_owned();
+        Box::pin(async move { Ok(Reply { status, body }) })
+    }
 
-    match req.uri().path() {
-        "/lodestone/character/1/" | "/lodestone/character/3/" => Html(CHARACTER).into_response(),
-        "/lodestone/character/1/class_job/" => Html(CLASS_JOBS).into_response(),
-        "/lodestone/character/1/mount/" if mobile => Html(MOUNTS).into_response(),
-        "/lodestone/character/1/mount/" => Html(MOUNTS_DESKTOP).into_response(),
-        "/lodestone/character/3/class_job/" => StatusCode::FORBIDDEN.into_response(),
-        "/lodestone/character/4/" => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        "/lodestone/character/" => Html(CHARACTER_SEARCH).into_response(),
-        _ => StatusCode::NOT_FOUND.into_response(),
+    fn sleep(&self, _duration: Duration) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+fn serve(path: &str, mobile: bool) -> (u16, &'static str) {
+    match path {
+        "/lodestone/character/1/" | "/lodestone/character/3/" => (200, CHARACTER),
+        "/lodestone/character/1/class_job/" => (200, CLASS_JOBS),
+        "/lodestone/character/1/mount/" if mobile => (200, MOUNTS),
+        "/lodestone/character/1/mount/" => (200, MOUNTS_DESKTOP),
+        "/lodestone/character/3/class_job/" => (403, ""),
+        "/lodestone/character/5/" | "/lodestone/character/6/" => (200, CHARACTER_WITH_GEAR),
+        "/lodestone/character/5/equipment/tooltip/0" => (200, TOOLTIP_MAIN_HAND),
+        "/lodestone/character/5/equipment/tooltip/3" => (200, TOOLTIP_BODY),
+        "/lodestone/character/6/equipment/tooltip/3" => (429, ""),
+        "/lodestone/character/4/" => (503, ""),
+        "/lodestone/character/" => (200, CHARACTER_SEARCH),
+        _ => (404, ""),
     }
 }

@@ -2,7 +2,8 @@
 //! `cargo test -- --ignored --nocapture`. IDs are discovered through search,
 //! so nothing here goes stale.
 
-use loco_rs::cache::{drivers::null, Cache};
+use std::time::Duration;
+
 use ruststone::{
     lodestone::{
         ids::{PageNo, SearchName},
@@ -14,15 +15,55 @@ use ruststone::{
             free_company::{FreeCompany, FreeCompanyMembers, MembersRequest},
             search::{CharacterEntry, FreeCompanyEntry, Search, SearchQuery},
         },
-        Cached, Lodestone, LodestoneError, Page, Selectors,
+        BoxFuture, Cached, Fetcher, Lodestone, LodestoneError, Page, Reply, Selectors,
     },
     settings::Settings,
 };
 use serde_json::Value;
+use url::Url;
 
-fn client() -> (Lodestone, Cache) {
-    let lodestone = Lodestone::new(Settings::default(), Selectors::load().unwrap()).unwrap();
-    (lodestone, Cache::new(null::new()))
+struct Http(reqwest::Client);
+
+impl Fetcher for Http {
+    fn get<'a>(
+        &'a self,
+        url: &'a Url,
+        user_agent: &'a str,
+        timeout: Duration,
+    ) -> BoxFuture<'a, Result<Reply, LodestoneError>> {
+        Box::pin(async move {
+            let get = async {
+                let res = self
+                    .0
+                    .get(url.clone())
+                    .header("user-agent", user_agent)
+                    .timeout(timeout)
+                    .send()
+                    .await?;
+                let status = res.status().as_u16();
+                Ok::<_, reqwest::Error>(Reply {
+                    status,
+                    body: res.text().await?,
+                })
+            };
+            get.await
+                .map_err(|e| LodestoneError::Transport(e.to_string()))
+        })
+    }
+
+    fn sleep(&self, duration: Duration) -> BoxFuture<'_, ()> {
+        Box::pin(tokio::time::sleep(duration))
+    }
+}
+
+fn client() -> Lodestone {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    Lodestone::new(
+        Settings::default(),
+        Selectors::load().unwrap(),
+        Http(reqwest::Client::new()),
+    )
+    .unwrap()
 }
 
 fn json<P>(page: &Cached<P>) -> Value {
@@ -38,8 +79,8 @@ fn query(name: &str) -> SearchQuery {
     }
 }
 
-async fn fetch<P: Page>(l: &Lodestone, c: &Cache, req: P::Request) -> Value {
-    let page = l.fetch::<P>(c, req).await.unwrap();
+async fn fetch<P: Page>(l: &Lodestone, req: P::Request) -> Value {
+    let page = l.fetch::<P>(req).await.unwrap();
     let value = json(&page);
     println!(
         "{}: {}",
@@ -52,11 +93,11 @@ async fn fetch<P: Page>(l: &Lodestone, c: &Cache, req: P::Request) -> Value {
 #[tokio::test]
 #[ignore = "hits the live Lodestone"]
 async fn character_pages_parse() {
-    let (l, c) = client();
-    let found = fetch::<Search<CharacterEntry>>(&l, &c, query("Alpha")).await;
+    let l = client();
+    let found = fetch::<Search<CharacterEntry>>(&l, query("Alpha")).await;
     let id = serde_json::from_value(found["items"][0]["id"].clone()).expect("a search result");
 
-    let character = fetch::<Character>(&l, &c, id).await;
+    let character = fetch::<Character>(&l, id).await;
     assert!(character["name"].is_string());
     assert!(character["world"]["data_center"].is_string());
     assert!(
@@ -73,24 +114,28 @@ async fn character_pages_parse() {
         "gearset drifted"
     );
 
-    let jobs = fetch::<ClassJobs>(&l, &c, id).await;
+    let jobs = fetch::<ClassJobs>(&l, id).await;
     assert!(jobs["jobs"]
         .as_array()
         .unwrap()
         .iter()
         .any(|j| j["level"].is_number()));
 
-    let mounts = fetch::<Mounts>(&l, &c, id).await;
-    assert!(mounts["total"].is_number() || mounts["items"].is_array());
+    match l.fetch::<Mounts>(id).await {
+        Ok(page) => {
+            let mounts = json(&page);
+            assert!(mounts["total"].is_number() || mounts["items"].is_array());
+        }
+        // The Lodestone has no mounts page for characters without mounts.
+        Err(LodestoneError::NotFound) => println!("no mounts"),
+        Err(e) => panic!("{e}"),
+    }
 
     match l
-        .fetch::<Achievements>(
-            &c,
-            AchievementsRequest {
-                id,
-                page: PageNo::FIRST,
-            },
-        )
+        .fetch::<Achievements>(AchievementsRequest {
+            id,
+            page: PageNo::FIRST,
+        })
         .await
     {
         Ok(page) => assert!(json(&page)["pagination"]["page"].is_number()),
@@ -102,25 +147,24 @@ async fn character_pages_parse() {
 #[tokio::test]
 #[ignore = "hits the live Lodestone"]
 async fn free_company_pages_parse() {
-    let (l, c) = client();
-    let found = fetch::<Search<FreeCompanyEntry>>(&l, &c, query("Moogle")).await;
+    let l = client();
+    let found = fetch::<Search<FreeCompanyEntry>>(&l, query("Moogle")).await;
     let id = serde_json::from_value(found["items"][0]["id"].clone()).expect("a search result");
 
-    let fc = fetch::<FreeCompany>(&l, &c, id).await;
+    let fc = fetch::<FreeCompany>(&l, id).await;
     assert!(fc["name"].is_string());
     assert!(fc["world"]["name"].is_string());
     assert!(fc["crest"]["bottom"].is_string() || fc["crest"]["top"].is_string());
 
     let members = fetch::<FreeCompanyMembers>(
         &l,
-        &c,
         MembersRequest {
             id,
             page: PageNo::FIRST,
         },
     )
     .await;
-    assert!(!members["items"].as_array().unwrap().is_empty());
+    assert_ne!(members["items"].as_array().unwrap().len(), 0);
     assert!(
         members["items"][0]["role"]["name"].is_string(),
         "member rank drifted"

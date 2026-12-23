@@ -1,50 +1,82 @@
-//! Typed application settings, read from the `settings:` block of
-//! `config/{env}.yaml`. Unknown keys are rejected so typos fail at boot.
+//! Typed application settings, read from the Worker's `vars`. Invalid values
+//! are errors, so a bad deployment fails loudly.
 
-use std::{
-    num::{NonZeroU64, NonZeroUsize},
-    time::Duration,
-};
+use std::{num::NonZeroU64, str::FromStr, time::Duration};
 
 use serde::Deserialize;
 use url::Url;
 
 use crate::lodestone::PageKind;
 
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug, Clone)]
 pub struct Settings {
     pub lodestone: LodestoneSettings,
     pub cache_ttl_secs: CacheTtl,
+    /// Entries kept per isolate. `0` disables the cache.
+    pub cache_max_entries: usize,
 }
 
-impl Settings {
-    /// Parse from Loco's untyped `config.settings` (a missing block means all
-    /// defaults).
-    ///
-    /// # Errors
-    /// When the block has unknown keys or values of the wrong type.
-    pub fn from_config(raw: Option<&serde_json::Value>) -> loco_rs::Result<Self> {
-        raw.map_or_else(
-            || Ok(Self::default()),
-            |value| {
-                Self::deserialize(value)
-                    .map_err(|e| loco_rs::Error::Message(format!("invalid `settings`: {e}")))
-            },
-        )
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            lodestone: LodestoneSettings::default(),
+            cache_ttl_secs: CacheTtl::default(),
+            cache_max_entries: 2000,
+        }
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+impl Settings {
+    /// Reads `LODESTONE_REGION`, `LODESTONE_BASE_URL`, `LODESTONE_TIMEOUT_MS`,
+    /// `CACHE_MAX_ENTRIES` and `CACHE_TTL_SECS` (a JSON object). Unset or
+    /// empty variables keep their defaults.
+    ///
+    /// # Errors
+    /// When a variable is set to an invalid value.
+    pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        fn set<T>(
+            slot: &mut T,
+            name: &str,
+            raw: Option<String>,
+            parse: impl FnOnce(&str) -> Result<T, String>,
+        ) -> Result<(), String> {
+            if let Some(raw) = raw.filter(|v| !v.is_empty()) {
+                *slot = parse(&raw).map_err(|e| format!("invalid `{name}`: {e}"))?;
+            }
+            Ok(())
+        }
+        fn from_str<T: FromStr<Err: ToString>>(raw: &str) -> Result<T, String> {
+            raw.parse().map_err(|e: T::Err| e.to_string())
+        }
+
+        let mut s = Self::default();
+        let name = "LODESTONE_REGION";
+        set(&mut s.lodestone.region, name, var(name), |raw| {
+            serde_json::from_value(raw.into()).map_err(|e| e.to_string())
+        })?;
+        let name = "LODESTONE_BASE_URL";
+        set(&mut s.lodestone.base_url, name, var(name), |raw| {
+            from_str(raw).map(Some)
+        })?;
+        let name = "LODESTONE_TIMEOUT_MS";
+        set(&mut s.lodestone.timeout_ms, name, var(name), from_str)?;
+        let name = "CACHE_MAX_ENTRIES";
+        set(&mut s.cache_max_entries, name, var(name), from_str)?;
+        let name = "CACHE_TTL_SECS";
+        set(&mut s.cache_ttl_secs, name, var(name), |raw| {
+            serde_json::from_str(raw).map_err(|e| e.to_string())
+        })?;
+        Ok(s)
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct LodestoneSettings {
     pub region: Region,
     /// Overrides `https://{region}.finalfantasyxiv.com/lodestone/` (tests, proxies).
     pub base_url: Option<Url>,
     /// Upstream request timeout, in milliseconds. Zero is rejected.
     pub timeout_ms: NonZeroU64,
-    /// Upper bound on simultaneous upstream requests. Zero is rejected.
-    pub max_concurrent: NonZeroUsize,
     pub user_agent_desktop: String,
     /// Lodestone only renders mount/minion lists for mobile clients.
     pub user_agent_mobile: String,
@@ -57,7 +89,6 @@ impl Default for LodestoneSettings {
             region: Region::Na,
             base_url: None,
             timeout_ms: NonZeroU64::new(10_000).unwrap(),
-            max_concurrent: NonZeroUsize::new(16).unwrap(),
             user_agent_desktop: "curl/7.73.0".into(),
             user_agent_mobile: "Mozilla/5.0 (iPhone; CPU OS 10_15_5 like Mac OS X) \
                                 AppleWebKit/605.1.15 (KHTML, like Gecko) Version/12.1.1 \
@@ -72,19 +103,17 @@ impl LodestoneSettings {
     ///
     /// # Errors
     /// When `base_url` cannot be a base (e.g. `data:` URLs).
-    pub fn base_url(&self) -> loco_rs::Result<Url> {
+    pub fn base_url(&self) -> Result<Url, String> {
         let mut url = match &self.base_url {
             Some(url) => url.clone(),
             None => Url::parse(&format!(
                 "https://{}.finalfantasyxiv.com/lodestone/",
                 self.region.subdomain()
             ))
-            .map_err(|e| loco_rs::Error::Message(e.to_string()))?,
+            .map_err(|e| e.to_string())?,
         };
         if url.cannot_be_a_base() {
-            return Err(loco_rs::Error::Message(format!(
-                "lodestone base_url `{url}` cannot be a base URL"
-            )));
+            return Err(format!("lodestone base_url `{url}` cannot be a base URL"));
         }
         if !url.path().ends_with('/') {
             url.set_path(&format!("{}/", url.path()));
@@ -178,9 +207,13 @@ impl CacheTtl {
 mod tests {
     use super::*;
 
+    fn with(name: &str, value: &str) -> Result<Settings, String> {
+        Settings::from_vars(|n| (n == name).then(|| value.to_owned()))
+    }
+
     #[test]
-    fn defaults_when_block_missing() {
-        let s = Settings::from_config(None).unwrap();
+    fn defaults_when_nothing_is_set() {
+        let s = Settings::from_vars(|_| None).unwrap();
         assert_eq!(
             s.lodestone.base_url().unwrap().as_str(),
             "https://na.finalfantasyxiv.com/lodestone/"
@@ -188,23 +221,26 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_keys() {
-        let raw = serde_json::json!({ "lodestone": { "regoin": "eu" } });
-        assert!(Settings::from_config(Some(&raw)).is_err());
+    fn reads_variables() {
+        let s = with("LODESTONE_REGION", "eu").unwrap();
+        assert_eq!(s.lodestone.region, Region::Eu);
+        let s = with("CACHE_TTL_SECS", r#"{"search":0}"#).unwrap();
+        assert_eq!(
+            (s.cache_ttl_secs.search, s.cache_ttl_secs.mounts),
+            (0, 3600)
+        );
     }
 
     #[test]
-    fn rejects_zero_timeout_and_concurrency() {
-        let timeout = serde_json::json!({ "lodestone": { "timeout_ms": 0 } });
-        assert!(Settings::from_config(Some(&timeout)).is_err());
-        let concurrent = serde_json::json!({ "lodestone": { "max_concurrent": 0 } });
-        assert!(Settings::from_config(Some(&concurrent)).is_err());
+    fn rejects_invalid_values() {
+        assert!(with("LODESTONE_REGION", "mars").is_err());
+        assert!(with("LODESTONE_TIMEOUT_MS", "0").is_err());
+        assert!(with("CACHE_TTL_SECS", r#"{"serach":1}"#).is_err());
     }
 
     #[test]
     fn base_url_gets_trailing_slash() {
-        let raw = serde_json::json!({ "lodestone": { "base_url": "http://127.0.0.1:1/x" } });
-        let s = Settings::from_config(Some(&raw)).unwrap();
+        let s = with("LODESTONE_BASE_URL", "http://127.0.0.1:1/x").unwrap();
         assert_eq!(
             s.lodestone.base_url().unwrap().as_str(),
             "http://127.0.0.1:1/x/"
