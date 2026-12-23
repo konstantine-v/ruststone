@@ -28,7 +28,7 @@ Set these under `vars` in `wrangler.jsonc`. Invalid values make every request fa
 
 ## Authentication
 
-Every route, including `/mcp` and `/_health`, needs `Authorization: Bearer <API_TOKEN>`. Anything else is `401` and never reaches the Lodestone. If the `API_TOKEN` secret is missing or shorter than 32 characters, every request is `503`.
+The homepage at `/` is public. Every other route, including `/mcp` and `/_health`, needs `Authorization: Bearer <API_TOKEN>`. Anything else is `401` and never reaches the Lodestone. If the `API_TOKEN` secret is missing or shorter than 32 characters, every request but the homepage is `503`.
 
 Replacing the secret revokes the old token:
 

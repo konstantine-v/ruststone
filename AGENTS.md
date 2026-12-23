@@ -7,6 +7,7 @@ The Workers runtime sets some rules:
 - State in `ROUTER` is shared between requests. Never keep streams, responses or async locks there: Workers forbids using one request's I/O from another.
 - `std::time::Instant` panics on wasm. Use `web_time`.
 - Register routes inside `app::router`, so the bearer-token layer covers them.
+- Files in `public/` are served to anyone, before the Worker and its token check. Put nothing private there, and no file whose path matches a route.
 
 ## Layout
 
@@ -26,6 +27,7 @@ src/lodestone/
   ids.rs                   # validated IDs / query values (400 on bad input)
   error.rs                 # LodestoneError → HTTP status
   pages/                   # one module per Lodestone page (output types + parsing)
+public/                    # homepage at `/`: static, public, served without starting the Worker
 assets/selectors/          # vendored lodestone-css-selectors (byte-for-byte)
 assets/gear_tooltip.json   # our own gear selectors; replaces the outdated profile/gearset.json
 tests/requests/            # request tests against a fixture Fetcher

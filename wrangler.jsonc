@@ -8,6 +8,8 @@
   "build": {
     "command": "cargo install -q worker-build@0.9.0 && worker-build --release"
   },
+  // The homepage. Served from the edge, so `/` never starts the Worker.
+  "assets": { "directory": "public" },
   "observability": { "enabled": true },
   // API_TOKEN is a secret: `wrangler secret put API_TOKEN`.
   "secrets": { "required": ["API_TOKEN"] },
