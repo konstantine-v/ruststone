@@ -1,58 +1,47 @@
-[workspace]
-
 [package]
 name = "ruststone"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 publish = false
-default-run = "ruststone-cli"
 
-[workspace.dependencies]
-# DB-less Loco: only the CLI and the in-memory (moka) cache are needed.
-loco-rs = { version = "1.1", default-features = false, features = [
-  "cli",
-  "cache_inmem",
-] }
+[lib]
+# `cdylib` is the Worker; `rlib` lets the native tests link the crate.
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-loco-rs = { workspace = true }
-async-trait = { version = "0.1" }
-axum = { version = "0.8" }
+axum = { version = "0.8", default-features = false, features = ["json", "query"] }
 chrono = { version = "0.4", default-features = false, features = ["serde", "std"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 html-escape = { version = "0.2" }
 regex = { version = "1.11" }
-# TLS via rustls + ring (installed in `Lodestone::new`); `ring` is already
-# needed by rustls-webpki, so this avoids also building aws-lc-rs.
+scraper = { version = "0.27" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = { version = "0.10" }
+subtle = { version = "2.6" }
+thiserror = { version = "2" }
+# Only `try_join!`; there is no Tokio runtime on Workers.
+tokio = { version = "1.45", default-features = false, features = ["macros"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+tower-http = { version = "0.7", default-features = false, features = ["cors"] }
+url = { version = "2.5", features = ["serde"] }
+# `std::time::Instant` panics on wasm32-unknown-unknown.
+web-time = { version = "1.1" }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+worker = { version = "0.9", features = ["http"] }
+
+[dev-dependencies]
+# The live tests need a native HTTP client.
 reqwest = { version = "0.13", default-features = false, features = [
   "rustls-no-provider",
   "gzip",
   "brotli",
 ] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-scraper = { version = "0.27" }
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
-thiserror = { version = "2" }
-tower = { version = "0.5", default-features = false, features = ["util"] }
-tokio = { version = "1.45", default-features = false, features = [
-  "macros",
-  "rt-multi-thread",
-  "sync",
-] }
-tracing = { version = "0.1" }
-url = { version = "2.5", features = ["serde"] }
-
-[[bin]]
-name = "ruststone-cli"
-path = "src/bin/main.rs"
-required-features = []
-
-[dev-dependencies]
-loco-rs = { workspace = true, features = ["testing"] }
-insta = { version = "1.34", features = ["json", "redactions"] }
-serial_test = { version = "3.1.1" }
-tokio = { version = "1.45", features = ["net"] }
+tokio = { version = "1.45", features = ["rt-multi-thread", "time"] }
 
 [profile.release]
-lto = "thin"
+lto = true
 codegen-units = 1
+opt-level = 3

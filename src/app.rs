@@ -1,75 +1,51 @@
-use async_trait::async_trait;
-use axum::Router as AxumRouter;
-use loco_rs::{
-    app::{AppContext, Hooks},
-    bgworker::Queue,
-    boot::{create_app, BootResult, StartMode},
-    config::Config,
-    controller::AppRoutes,
-    environment::Environment,
-    task::Tasks,
-    Result,
+//! The application router, independent of the Workers runtime.
+
+use axum::{
+    http::{header, Method, StatusCode},
+    middleware,
+    response::Response,
+    routing::get,
+    Json, Router,
 };
+use serde_json::{json, Value};
+use tower_http::cors::{Any, CorsLayer};
 
 use crate::{
+    auth::{require_bearer, Auth},
     controllers,
-    lodestone::{Lodestone, Selectors},
+    error::error_response,
+    lodestone::Lodestone,
     mcp,
-    settings::Settings,
 };
 
-pub struct App;
+async fn health() -> Json<Value> {
+    Json(json!({ "ok": true }))
+}
 
-#[async_trait]
-impl Hooks for App {
-    fn app_name() -> &'static str {
-        env!("CARGO_CRATE_NAME")
-    }
+async fn not_found() -> Response {
+    error_response(StatusCode::NOT_FOUND, "not_found", "no such route")
+}
 
-    fn app_version() -> String {
-        format!(
-            "{} ({})",
-            env!("CARGO_PKG_VERSION"),
-            option_env!("BUILD_SHA")
-                .or(option_env!("GITHUB_SHA"))
-                .unwrap_or("dev")
+/// Every route, behind the bearer-token check.
+///
+/// Layer order matters. MCP tools call the inner router directly, so they are
+/// not asked for a token twice. CORS is outermost because browsers send
+/// preflight requests without credentials.
+pub fn router(lodestone: Lodestone, auth: Auth) -> Router {
+    let api = Router::new()
+        .route("/_health", get(health))
+        .merge(controllers::characters::routes())
+        .merge(controllers::free_companies::routes())
+        .merge(controllers::groups::routes())
+        .fallback(not_found)
+        .with_state(lodestone);
+
+    mcp::mount(api)
+        .layer(middleware::from_fn_with_state(auth, require_bearer))
+        .layer(
+            CorsLayer::new()
+                .allow_origin(Any)
+                .allow_methods([Method::GET, Method::OPTIONS])
+                .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]),
         )
-    }
-
-    async fn boot(
-        mode: StartMode,
-        environment: &Environment,
-        config: Config,
-    ) -> Result<BootResult> {
-        create_app::<Self>(mode, environment, config).await
-    }
-
-    /// Builds the Lodestone client once. Invalid settings or selector files
-    /// fail here, at boot, rather than on the first request.
-    async fn after_context(ctx: AppContext) -> Result<AppContext> {
-        let settings = Settings::from_config(ctx.config.settings.as_ref())?;
-        let lodestone = Lodestone::new(settings, Selectors::load()?)?;
-        ctx.shared_store.insert(lodestone);
-        Ok(ctx)
-    }
-
-    fn routes(_ctx: &AppContext) -> AppRoutes {
-        AppRoutes::with_default_routes()
-            .add_route(controllers::characters::routes())
-            .add_route(controllers::free_companies::routes())
-            .add_route(controllers::groups::linkshell_routes())
-            .add_route(controllers::groups::cwls_routes())
-            .add_route(controllers::groups::pvp_team_routes())
-    }
-
-    /// The MCP tools call the router built so far, so this must run last.
-    async fn after_routes(router: AxumRouter, _ctx: &AppContext) -> Result<AxumRouter> {
-        Ok(mcp::mount(router))
-    }
-
-    async fn connect_workers(_ctx: &AppContext, _queue: &Queue) -> Result<()> {
-        Ok(())
-    }
-
-    fn register_tasks(_tasks: &mut Tasks) {}
 }

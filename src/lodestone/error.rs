@@ -1,5 +1,9 @@
-use axum::http::StatusCode;
-use loco_rs::controller::ErrorDetail;
+use axum::{
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+
+use crate::error::{error_response, warn};
 
 /// Everything that can go wrong between a validated request and a parsed page.
 #[derive(Debug, thiserror::Error)]
@@ -17,7 +21,7 @@ pub enum LodestoneError {
     #[error("the Lodestone answered with {0}")]
     Upstream(StatusCode),
     #[error("could not reach the Lodestone: {0}")]
-    Transport(#[source] reqwest::Error),
+    Transport(String),
     #[error("could not parse the Lodestone page: {0}")]
     Parse(#[from] ParseError),
 }
@@ -27,8 +31,8 @@ pub enum LodestoneError {
 pub enum ParseError {
     #[error("required field `{0}` is missing")]
     Missing(&'static str),
-    #[error("parser task failed: {0}")]
-    Task(String),
+    #[error("could not serialize: {0}")]
+    Serialize(#[from] serde_json::Error),
 }
 
 impl LodestoneError {
@@ -58,22 +62,13 @@ impl LodestoneError {
     }
 }
 
-impl From<reqwest::Error> for LodestoneError {
-    fn from(err: reqwest::Error) -> Self {
-        if err.is_timeout() {
-            Self::Timeout
-        } else {
-            Self::Transport(err)
-        }
-    }
-}
-
-impl From<LodestoneError> for loco_rs::Error {
-    fn from(err: LodestoneError) -> Self {
-        let status = err.status();
+impl IntoResponse for LodestoneError {
+    fn into_response(self) -> Response {
+        let status = self.status();
+        let message = self.to_string();
         if status.is_server_error() {
-            tracing::warn!(error = %err, "lodestone request failed");
+            warn(&format!("lodestone request failed: {message}"));
         }
-        Self::CustomError(status, ErrorDetail::new(err.code(), err.to_string()))
+        error_response(status, self.code(), &message)
     }
 }

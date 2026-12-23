@@ -1,18 +1,24 @@
-use axum::extract::Query;
-use loco_rs::prelude::*;
+use std::future::Future;
+
+use axum::{
+    extract::{Path, Query, State},
+    response::Response,
+    routing::get,
+    Router,
+};
 use serde::{Deserialize, Serialize};
 
-use super::{cached_json, include, respond, Included, PageQuery};
+use super::{cached_json, include, respond, Included, PageQuery, Result};
 use crate::lodestone::{
     ids::{CharacterId, CommaList, PageNo},
     pages::{
         achievements::{Achievements, AchievementsRequest},
         character::Character,
         class_jobs::ClassJobs,
-        collections::{Minions, Mounts},
+        collections::{Collection, Minions, Mounts},
         search::{CharacterEntry, Search, SearchQuery},
     },
-    Cached, Lodestone, Page,
+    Cached, Lodestone, LodestoneError, Page,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -43,48 +49,53 @@ struct CharacterResponse {
     minions: Included<Cached<Minions>>,
 }
 
+/// Replaces a 404 with `empty`. The Lodestone has no mount or minion page for
+/// a character that owns none. A character that does not exist still fails,
+/// because its profile is fetched alongside.
+async fn or_empty<P: Page>(
+    fetch: impl Future<Output = Result<Cached<P>>>,
+    empty: P,
+) -> Result<Cached<P>> {
+    match fetch.await {
+        Err(LodestoneError::NotFound) => Ok(Cached::of(&empty)?),
+        result => result,
+    }
+}
+
 /// `GET /api/characters?name=&world=|dc=&page=`
-#[debug_handler]
 async fn search(
-    lodestone: Lodestone,
-    State(ctx): State<AppContext>,
+    State(lodestone): State<Lodestone>,
     Query(q): Query<SearchQuery>,
 ) -> Result<Response> {
-    respond::<Search<CharacterEntry>>(&lodestone, &ctx, q).await
+    respond::<Search<CharacterEntry>>(&lodestone, q).await
 }
 
 /// `GET /api/characters/{id}?include=class_jobs,achievements,mounts,minions`
 ///
 /// Included sections are fetched concurrently with the profile.
-#[debug_handler]
 async fn show(
-    lodestone: Lodestone,
-    State(ctx): State<AppContext>,
+    State(lodestone): State<Lodestone>,
     Path(id): Path<CharacterId>,
     Query(q): Query<ShowQuery>,
 ) -> Result<Response> {
-    let cache = &ctx.cache;
     let wants = |s| q.include.contains(&s);
     let (character, class_jobs, achievements, mounts, minions) = tokio::try_join!(
-        lodestone.fetch::<Character>(cache, id),
-        include(
-            wants(Section::ClassJobs),
-            lodestone.fetch::<ClassJobs>(cache, id)
-        ),
+        lodestone.fetch::<Character>(id),
+        include(wants(Section::ClassJobs), lodestone.fetch::<ClassJobs>(id)),
         include(
             wants(Section::Achievements),
-            lodestone.fetch::<Achievements>(
-                cache,
-                AchievementsRequest {
-                    id,
-                    page: PageNo::FIRST
-                }
-            ),
+            lodestone.fetch::<Achievements>(AchievementsRequest {
+                id,
+                page: PageNo::FIRST
+            }),
         ),
-        include(wants(Section::Mounts), lodestone.fetch::<Mounts>(cache, id)),
+        include(
+            wants(Section::Mounts),
+            or_empty(lodestone.fetch(id), Mounts(Collection::empty())),
+        ),
         include(
             wants(Section::Minions),
-            lodestone.fetch::<Minions>(cache, id)
+            or_empty(lodestone.fetch(id), Minions(Collection::empty())),
         ),
     )?;
 
@@ -101,7 +112,7 @@ async fn show(
         .map(|kind| lodestone.ttl(kind))
         .fold(lodestone.ttl(Character::KIND), std::cmp::min);
 
-    cached_json(
+    Ok(cached_json(
         max_age,
         CharacterResponse {
             character,
@@ -110,57 +121,48 @@ async fn show(
             mounts,
             minions,
         },
-    )
+    ))
 }
 
 /// `GET /api/characters/{id}/class_jobs`
-#[debug_handler]
 async fn class_jobs(
-    lodestone: Lodestone,
-    State(ctx): State<AppContext>,
+    State(lodestone): State<Lodestone>,
     Path(id): Path<CharacterId>,
 ) -> Result<Response> {
-    respond::<ClassJobs>(&lodestone, &ctx, id).await
+    respond::<ClassJobs>(&lodestone, id).await
 }
 
 /// `GET /api/characters/{id}/achievements?page=`
-#[debug_handler]
 async fn achievements(
-    lodestone: Lodestone,
-    State(ctx): State<AppContext>,
+    State(lodestone): State<Lodestone>,
     Path(id): Path<CharacterId>,
     Query(q): Query<PageQuery>,
 ) -> Result<Response> {
-    respond::<Achievements>(&lodestone, &ctx, AchievementsRequest { id, page: q.page }).await
+    respond::<Achievements>(&lodestone, AchievementsRequest { id, page: q.page }).await
 }
 
 /// `GET /api/characters/{id}/mounts`
-#[debug_handler]
 async fn mounts(
-    lodestone: Lodestone,
-    State(ctx): State<AppContext>,
+    State(lodestone): State<Lodestone>,
     Path(id): Path<CharacterId>,
 ) -> Result<Response> {
-    respond::<Mounts>(&lodestone, &ctx, id).await
+    respond::<Mounts>(&lodestone, id).await
 }
 
 /// `GET /api/characters/{id}/minions`
-#[debug_handler]
 async fn minions(
-    lodestone: Lodestone,
-    State(ctx): State<AppContext>,
+    State(lodestone): State<Lodestone>,
     Path(id): Path<CharacterId>,
 ) -> Result<Response> {
-    respond::<Minions>(&lodestone, &ctx, id).await
+    respond::<Minions>(&lodestone, id).await
 }
 
-pub fn routes() -> Routes {
-    Routes::new()
-        .prefix("/api/characters")
-        .add("/", get(search))
-        .add("/{id}", get(show))
-        .add("/{id}/class_jobs", get(class_jobs))
-        .add("/{id}/achievements", get(achievements))
-        .add("/{id}/mounts", get(mounts))
-        .add("/{id}/minions", get(minions))
+pub fn routes() -> Router<Lodestone> {
+    Router::new()
+        .route("/api/characters", get(search))
+        .route("/api/characters/{id}", get(show))
+        .route("/api/characters/{id}/class_jobs", get(class_jobs))
+        .route("/api/characters/{id}/achievements", get(achievements))
+        .route("/api/characters/{id}/mounts", get(mounts))
+        .route("/api/characters/{id}/minions", get(minions))
 }

@@ -1,8 +1,12 @@
-use axum::extract::Query;
-use loco_rs::prelude::*;
+use axum::{
+    extract::{Path, Query, State},
+    response::Response,
+    routing::get,
+    Router,
+};
 use serde::{Deserialize, Serialize};
 
-use super::{cached_json, include, respond, Included, PageQuery};
+use super::{cached_json, include, respond, Included, PageQuery, Result};
 use crate::lodestone::{
     ids::{CommaList, FreeCompanyId, PageNo},
     pages::{
@@ -32,36 +36,28 @@ struct FreeCompanyResponse {
 }
 
 /// `GET /api/free_companies?name=&world=|dc=&page=`
-#[debug_handler]
 async fn search(
-    lodestone: Lodestone,
-    State(ctx): State<AppContext>,
+    State(lodestone): State<Lodestone>,
     Query(q): Query<SearchQuery>,
 ) -> Result<Response> {
-    respond::<Search<FreeCompanyEntry>>(&lodestone, &ctx, q).await
+    respond::<Search<FreeCompanyEntry>>(&lodestone, q).await
 }
 
 /// `GET /api/free_companies/{id}?include=members` (members: first page).
-#[debug_handler]
 async fn show(
-    lodestone: Lodestone,
-    State(ctx): State<AppContext>,
+    State(lodestone): State<Lodestone>,
     Path(id): Path<FreeCompanyId>,
     Query(q): Query<ShowQuery>,
 ) -> Result<Response> {
-    let cache = &ctx.cache;
     let wants_members = q.include.contains(&Section::Members);
     let (free_company, members) = tokio::try_join!(
-        lodestone.fetch::<FreeCompany>(cache, id),
+        lodestone.fetch::<FreeCompany>(id),
         include(
             wants_members,
-            lodestone.fetch::<FreeCompanyMembers>(
-                cache,
-                MembersRequest {
-                    id,
-                    page: PageNo::FIRST
-                }
-            ),
+            lodestone.fetch::<FreeCompanyMembers>(MembersRequest {
+                id,
+                page: PageNo::FIRST
+            }),
         ),
     )?;
 
@@ -69,30 +65,27 @@ async fn show(
     if wants_members {
         max_age = max_age.min(lodestone.ttl(FreeCompanyMembers::KIND));
     }
-    cached_json(
+    Ok(cached_json(
         max_age,
         FreeCompanyResponse {
             free_company,
             members,
         },
-    )
+    ))
 }
 
 /// `GET /api/free_companies/{id}/members?page=`
-#[debug_handler]
 async fn members(
-    lodestone: Lodestone,
-    State(ctx): State<AppContext>,
+    State(lodestone): State<Lodestone>,
     Path(id): Path<FreeCompanyId>,
     Query(q): Query<PageQuery>,
 ) -> Result<Response> {
-    respond::<FreeCompanyMembers>(&lodestone, &ctx, MembersRequest { id, page: q.page }).await
+    respond::<FreeCompanyMembers>(&lodestone, MembersRequest { id, page: q.page }).await
 }
 
-pub fn routes() -> Routes {
-    Routes::new()
-        .prefix("/api/free_companies")
-        .add("/", get(search))
-        .add("/{id}", get(show))
-        .add("/{id}/members", get(members))
+pub fn routes() -> Router<Lodestone> {
+    Router::new()
+        .route("/api/free_companies", get(search))
+        .route("/api/free_companies/{id}", get(show))
+        .route("/api/free_companies/{id}/members", get(members))
 }

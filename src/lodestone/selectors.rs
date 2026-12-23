@@ -51,12 +51,19 @@ impl Selectors {
     /// # Errors
     /// When a file is missing a field the parsers need, or contains an
     /// invalid selector or regex.
-    pub fn load() -> loco_rs::Result<Self> {
+    pub fn load() -> Result<Self, String> {
         Ok(Self {
             character: CharacterSels {
                 profile: file!("profile/character.json"),
                 attributes: file!("profile/attributes.json"),
-                gear: file!("profile/gearset.json"),
+                // Ours: upstream's `gearset.json` predates lazy-loaded tooltips.
+                gear: parse(
+                    "gear_tooltip.json",
+                    include_str!(concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/assets/gear_tooltip.json"
+                    )),
+                )?,
             },
             class_jobs: file!("profile/classjob.json"),
             achievements: file!("profile/achievements.json"),
@@ -86,9 +93,8 @@ impl Selectors {
     }
 }
 
-fn parse<T: DeserializeOwned>(path: &str, json: &str) -> loco_rs::Result<T> {
-    serde_json::from_str(json)
-        .map_err(|e| loco_rs::Error::Message(format!("selectors `{path}`: {e}")))
+fn parse<T: DeserializeOwned>(path: &str, json: &str) -> Result<T, String> {
+    serde_json::from_str(json).map_err(|e| format!("selectors `{path}`: {e}"))
 }
 
 #[cfg(test)]

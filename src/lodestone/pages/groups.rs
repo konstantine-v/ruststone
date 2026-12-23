@@ -152,8 +152,7 @@ impl Page for PvpTeam {
             members: members
                 .root
                 .first(s)
-                .map(|root| members.entry.parse(root, MemberSels::parse))
-                .unwrap_or_default(),
+                .map_or_default(|root| members.entry.parse(root, MemberSels::parse)),
         })
     }
 }

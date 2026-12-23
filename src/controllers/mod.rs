@@ -7,11 +7,16 @@ pub mod groups;
 
 use std::{future::Future, time::Duration};
 
-use axum::http::header;
-use loco_rs::prelude::*;
+use axum::{
+    http::header,
+    response::{IntoResponse, Response},
+    Json,
+};
 use serde::Deserialize;
 
 use crate::lodestone::{ids::PageNo, Lodestone, LodestoneError, Page};
+
+type Result<T, E = LodestoneError> = std::result::Result<T, E>;
 
 /// `?page=` for paginated sub-resources (defaults to 1).
 #[derive(Debug, Deserialize)]
@@ -21,23 +26,16 @@ pub struct PageQuery {
 }
 
 /// JSON with a `Cache-Control` matching how long the data is cached here.
-pub(crate) fn cached_json<T: serde::Serialize>(max_age: Duration, body: T) -> Result<Response> {
-    format::render()
-        .header(
-            header::CACHE_CONTROL,
-            format!("public, max-age={}", max_age.as_secs()),
-        )
-        .json(body)
+/// `private`, because shared caches must not serve it without a token.
+pub(crate) fn cached_json<T: serde::Serialize>(max_age: Duration, body: T) -> Response {
+    let cache_control = format!("private, max-age={}", max_age.as_secs());
+    ([(header::CACHE_CONTROL, cache_control)], Json(body)).into_response()
 }
 
 /// Fetches one page and responds with it.
-pub(crate) async fn respond<P: Page>(
-    lodestone: &Lodestone,
-    ctx: &AppContext,
-    req: P::Request,
-) -> Result<Response> {
-    let body = lodestone.fetch::<P>(&ctx.cache, req).await?;
-    cached_json(lodestone.ttl(P::KIND), body)
+pub(crate) async fn respond<P: Page>(lodestone: &Lodestone, req: P::Request) -> Result<Response> {
+    let body = lodestone.fetch::<P>(req).await?;
+    Ok(cached_json(lodestone.ttl(P::KIND), body))
 }
 
 /// An `?include=`d section of a response.
